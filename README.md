@@ -155,6 +155,6 @@ aus der Spec (jede Zelle genau einmal).
 - IMPLEMENTED: Decoder (alle Farbarten/Bittiefen, non-interlaced UND Adam7),
   CRC-Check, tRNS/tEXt, PPM-Export, CLI, Review-Fixes (doppelte PLTE/tRNS
   abgelehnt, Paletten-Index-Bounds, CLI fängt auch OSError).
-- TESTED: 58/58 unittests (`python -m unittest test_pngparser`), ruff clean,
+- TESTED (Stand 2026-11-20): 67/67 unittests (`python -m unittest test_pngparser`), ruff clean,
   basedpyright 0 Errors / 0 Warnungen, CLI-Feldtest mit generiertem sowie
   gezielt korruptiertem PNG (CRC-Fehler-Fall: Exit 1, Fehler auf stderr).
