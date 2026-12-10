@@ -370,6 +370,8 @@ def iter_chunks(
                 f"CRC32 passt nicht bei Chunk {ctype.decode('ascii', 'replace')} "
                 f"an Position {pos}: gespeichert {crc_stored:08X}, berechnet {crc_computed:08X}"
             )
+        if ctype == b"IEND" and length:
+            raise PngFormatError("IEND darf keine Daten enthalten")
         yield Chunk(
             offset=pos,
             type_name=ctype.decode("latin-1"),
@@ -379,8 +381,6 @@ def iter_chunks(
         )
         pos += 8 + length + 4
         if ctype == b"IEND":
-            if length:
-                raise PngFormatError("IEND darf keine Daten enthalten")
             break
     trailing = stream.read(1)
     if trailing:
@@ -391,6 +391,8 @@ def iter_chunks(
 
 def _inflate_bounded(compressed: bytes, max_bytes: int, label: str) -> bytes:
     """Zlib-Daten mit harter Ausgabegrenze entpacken (Schutz vor Decompression-Bombs)."""
+    if max_bytes < 0:
+        raise ValueError("max_bytes muss >= 0 sein")
     decompressor = zlib.decompressobj()
     try:
         out = decompressor.decompress(compressed, max_bytes + 1)
@@ -403,6 +405,8 @@ def _inflate_bounded(compressed: bytes, max_bytes: int, label: str) -> bytes:
             raise PngUnsupportedError(
                 f"{label}: entpackte Daten ueberschreiten Limit von {max_bytes} Bytes"
             )
+        if decompressor.unused_data:
+            raise PngFormatError(f"{label}: überschüssige Bytes nach dem zlib-Stream")
         out += tail
     except zlib.error as exc:
         raise PngFormatError(f"{label}: deflate-Daten sind korrupt ({exc})") from exc
@@ -1000,7 +1004,8 @@ def stream_png_rgba(
         name = chunk.type_name
         if name == "IEND":
             saw_iend = True
-            break
+            # Generator bis zum Ende laufen lassen, damit trailing-Bytes-Prüfung greift.
+            continue
         if name == "IHDR":
             raise PngFormatError("IHDR darf nur einmal direkt am Anfang stehen")
         if name == "PLTE":

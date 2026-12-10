@@ -1069,6 +1069,22 @@ class IoAndExportTests(unittest.TestCase):
         streamed = list(pngparser.stream_png_rgba(io.BytesIO(png_bytes)))
         self.assertEqual(streamed, expected)
 
+    def test_stream_png_rgba_rejects_nonempty_iend_and_trailing_bytes(self) -> None:
+        good = encode_png(1, 1, 8, 2, rows=[bytes((1, 2, 3))])
+        with self.assertRaisesRegex(PngFormatError, "hinter IEND"):
+            list(pngparser.stream_png_rgba(io.BytesIO(good + b"junk")))
+        ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+        bad_iend = b"".join(
+            [
+                SIGNATURE,
+                make_chunk(b"IHDR", ihdr),
+                make_chunk(b"IDAT", zlib.compress(b"\x00\x01\x02\x03")),
+                make_chunk(b"IEND", b"x"),
+            ]
+        )
+        with self.assertRaisesRegex(PngFormatError, "IEND darf keine Daten"):
+            list(pngparser.stream_png_rgba(io.BytesIO(bad_iend)))
+
 
 if __name__ == "__main__":
     unittest.main()
