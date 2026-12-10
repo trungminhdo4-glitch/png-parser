@@ -32,6 +32,7 @@ python pngparser.py bild.png                 # Info + Chunktabelle + CRC-Status
 python pngparser.py bild.png --ppm out.ppm   # in PPM (P6) exportieren
 python pngparser.py bild.png --pam out.pam   # in PAM (P7) mit Alphakanal exportieren
 python pngparser.py bild.png --pixels 8      # erste 8 Pixel zeigen
+python pngparser.py bild.png --json --pixels 8 > info.json
 python pngparser.py bild.png --max-pixels 25000000  # größere Bilder zulassen
 python pngparser.py bild.png --no-crc        # CRC aus (Fehlersuche)
 ```
@@ -45,6 +46,14 @@ PAM schreibt vier 8-Bit-Kanäle pro Pixel und übernimmt die Transparenz
 aus dem Alphakanal oder aus `tRNS`. Der Export ist auch über
 `img.save_pam("out.pam")` verfügbar. Beide Exportformate schreiben das
 Raster in Blöcken.
+
+`--json` schreibt genau ein JSON-Dokument nach stdout (`schema_version: 1`).
+Es enthält Maße, Farbart, Bittiefe, Interlace, tEXt und eine Liste der Chunks
+mit Dateioffset, Nutzdatenlänge und CRC-Status. Nur mit `--pixels N` kommt
+ein Array mit bis zu N RGBA-Pixeln in Rasterreihenfolge hinzu (N ≥ 0).
+Die Ausgabe schreibt Pixel in Blöcken, statt die ganze Stichprobe zu puffern.
+`--json` ist nicht mit `--ppm` oder `--pam` kombinierbar. Lesefehler gehen
+weiterhin nach stderr.
 
 ## Das Know-how — PNG-Dateistruktur Byte je Byte
 

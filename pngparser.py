@@ -18,12 +18,13 @@ Beispiel:
     img.save_ppm("bild.ppm")   # ohne Lib anschau- und editierbar machen
 
 CLI:
-    python pngparser.py bild.png [--ppm out.ppm | --pam out.pam] [--pixels N] [--max-pixels N] [--no-crc]
+    python pngparser.py bild.png [--json | --ppm out.ppm | --pam out.pam] [--pixels N] [--max-pixels N] [--no-crc]
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import struct
 import sys
@@ -32,7 +33,7 @@ from collections.abc import Iterator
 from contextlib import suppress
 from dataclasses import dataclass
 from itertools import islice
-from typing import BinaryIO, cast
+from typing import BinaryIO, TextIO, cast
 
 SIGNATURE = b"\x89PNG\r\n\x1a\n"
 DEFAULT_MAX_PIXELS = 16_000_000
@@ -702,14 +703,57 @@ def write_pam(img: PngImage, path: str) -> None:
 # --------------------------------------------------------------------------
 
 
+def _json_metadata(img: PngImage) -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "width": img.width,
+        "height": img.height,
+        "bit_depth": img.bit_depth,
+        "color_type": img.color_type,
+        "color_type_name": img.color_type_name,
+        "channels": img.channels,
+        "interlace": img.interlace,
+        "palette_entries": len(img.palette) if img.palette is not None else 0,
+        "transparency_bytes": len(img.trns) if img.trns is not None else 0,
+        "text": img.text,
+        "chunks": [
+            {
+                "type": chunk.type_name,
+                "offset": chunk.offset,
+                "length": len(chunk.data),
+                "crc_ok": chunk.crc_ok(),
+            }
+            for chunk in img.chunks
+        ],
+    }
+
+
+def _write_json(img: PngImage, pixels: int | None, out: TextIO) -> None:
+    metadata = json.dumps(_json_metadata(img), separators=(",", ":"))
+    if pixels is None:
+        _ = out.write(metadata + "\n")
+        return
+
+    _ = out.write(metadata[:-1] + ',"pixels":[')
+    sample = islice(img.iter_rgba(), min(pixels, img.width * img.height))
+    separator = ""
+    # Encode fixed-size batches using the C encoder without materializing the sample.
+    while batch := list(islice(sample, 512)):
+        encoded = json.dumps(batch, separators=(",", ":"))
+        _ = out.write(separator + encoded[1:-1])
+        separator = ","
+    _ = out.write("]}\n")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="PNG-Datei ohne Bildbibliothek lesen (Lern-Parser, nur stdlib)."
     )
     parser.add_argument("path", help="PNG-Datei")
-    export = parser.add_mutually_exclusive_group()
-    export.add_argument("--ppm", metavar="ZIEL", help="Nach PPM (P6) exportieren")
-    export.add_argument("--pam", metavar="ZIEL", help="Nach PAM (P7, RGBA) exportieren")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--ppm", metavar="ZIEL", help="Nach PPM (P6) exportieren")
+    mode.add_argument("--pam", metavar="ZIEL", help="Nach PAM (P7, RGBA) exportieren")
+    mode.add_argument("--json", action="store_true", help="Metadaten als JSON ausgeben")
     parser.add_argument(
         "--pixels",
         metavar="N",
@@ -736,15 +780,21 @@ def main(argv: list[str] | None = None) -> int:
     pixels = cast("int | None", args.pixels)
     ppm = cast("str | None", args.ppm)
     pam = cast("str | None", args.pam)
+    json_mode = cast(bool, args.json)
     max_pixels = cast(int, args.max_pixels)
     if max_pixels < 1:
         parser.error("--max-pixels muss mindestens 1 sein")
+    if json_mode and pixels is not None and pixels < 0:
+        parser.error("--pixels muss mit --json mindestens 0 sein")
 
     try:
         img = load(path, verify_crc=not no_crc, max_pixels=max_pixels)
     except (PngError, OSError) as exc:
         print(f"FEHLER: {exc}", file=sys.stderr)
         return 1
+    if json_mode:
+        _write_json(img, pixels, sys.stdout)
+        return 0
     print(f"Datei: {path}")
     print(f"  Maße: {img.width} x {img.height}")
     print(
