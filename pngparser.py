@@ -29,10 +29,10 @@ import os
 import struct
 import sys
 import zlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
-from itertools import islice
+from itertools import accumulate, islice, repeat
 from typing import BinaryIO, TextIO, cast
 
 SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -100,19 +100,6 @@ def bpp(bit_depth: int, channels: int) -> int:
     (1/2/4 Bit) teilen sich mehrere Pixel ein Byte -> mindestens 1 Byte.
     """
     return max(1, (bit_depth * channels + 7) // 8)
-
-
-def _paeth(a: int, b: int, c: int) -> int:
-    """Paeth-Predictor (PNG-Spec, 9.2): closest of a / b / c to p = a + b - c."""
-    p = a + b - c
-    pa = abs(p - a)
-    pb = abs(p - b)
-    pc = abs(p - c)
-    if pa <= pb and pa <= pc:
-        return a
-    if pb <= pc:
-        return b
-    return c
 
 
 @dataclass(frozen=True)
@@ -520,6 +507,7 @@ def _split_middle_chunks(
     text: dict[str, str] = {}
     metadata: dict[str, object] = {}
     idats: list[bytes] = []
+    text_bytes_used = 0
     prev_name = "IHDR"
     idat_started = False
     for chunk in chunks[1:-1]:
@@ -582,12 +570,24 @@ def _split_middle_chunks(
         elif name == "tEXt":
             if b"\x00" in chunk.data:
                 keyword, _, value = chunk.data.partition(b"\x00")
+                added = len(keyword) + len(value)
+                if text_bytes_used + added > max_text_bytes:
+                    raise PngUnsupportedError(
+                        f"tEXt: kumulative Textdaten ueberschreiten Limit von {max_text_bytes} Bytes"
+                    )
+                text_bytes_used += added
                 text[keyword.decode("latin-1")] = value.decode("latin-1")
         elif name == "zTXt":
             if b"\x00" in chunk.data:
                 keyword, _, rest = chunk.data.partition(b"\x00")
                 if rest and rest[0] == 0:
-                    raw_text = _inflate_bounded(rest[1:], max_text_bytes, "zTXt")
+                    remaining = max_text_bytes - text_bytes_used - len(keyword)
+                    if remaining < 0:
+                        raise PngUnsupportedError(
+                            f"zTXt: kumulative Textdaten ueberschreiten Limit von {max_text_bytes} Bytes"
+                        )
+                    raw_text = _inflate_bounded(rest[1:], remaining, "zTXt")
+                    text_bytes_used += len(keyword) + len(raw_text)
                     text[keyword.decode("latin-1")] = raw_text.decode("latin-1")
         elif name == "iTXt":
             parts = chunk.data.split(b"\x00", 1)
@@ -598,10 +598,20 @@ def _split_middle_chunks(
                 rem = rest[2:].split(b"\x00", 2)
                 if len(rem) == 3:
                     _, _, text_payload = rem
+                    remaining = max_text_bytes - text_bytes_used - len(keyword_b)
+                    if remaining < 0:
+                        raise PngUnsupportedError(
+                            f"iTXt: kumulative Textdaten ueberschreiten Limit von {max_text_bytes} Bytes"
+                        )
                     if comp_flag == 1:
                         if comp_method != 0:
                             raise PngFormatError(f"iTXt: unbekannte Kompression {comp_method}")
-                        text_payload = _inflate_bounded(text_payload, max_text_bytes, "iTXt")
+                        text_payload = _inflate_bounded(text_payload, remaining, "iTXt")
+                    elif len(text_payload) > remaining:
+                        raise PngUnsupportedError(
+                            f"iTXt: kumulative Textdaten ueberschreiten Limit von {max_text_bytes} Bytes"
+                        )
+                    text_bytes_used += len(keyword_b) + len(text_payload)
                     text[keyword_b.decode("latin-1")] = text_payload.decode("utf-8", "replace")
         elif name == "pHYs":
             if len(chunk.data) == 9:
@@ -649,6 +659,16 @@ def _split_middle_chunks(
 # --------------------------------------------------------------------------
 
 
+def _up_filter_masks(stride: int) -> tuple[int, int]:
+    """SWAR-Bitmasken für byteweise Addition mod 256 in einem Big-Int-Schritt."""
+    if stride <= 0:
+        return (0, 0)
+    return (
+        int.from_bytes(b"\x7f" * stride, "little"),
+        int.from_bytes(b"\x80" * stride, "little"),
+    )
+
+
 def _unfilter_row(
     filter_type: int,
     row: bytearray,
@@ -656,48 +676,73 @@ def _unfilter_row(
     stride: int,
     byte_pp: int,
     row_index: int,
+    up_masks: tuple[int, int] | None = None,
 ) -> bytearray:
     """Einzelne Scanline in-place unfiltern (O(stride) Speicher)."""
-    if filter_type not in (0, 1, 2, 3, 4):
-        raise PngFormatError(
-            f"Unbekannter Filtertyp {filter_type} in Scanline {row_index} (erlaubt: 0-4)"
-        )
-    if filter_type == 1:  # Sub: links addieren
-        for i in range(byte_pp, stride):
-            row[i] = (row[i] + row[i - byte_pp]) & 0xFF
-    elif filter_type == 2:  # Up: oben addieren
-        for i in range(stride):
+    if filter_type == 0:  # None
+        return row
+    if filter_type == 1:  # Sub: links addieren (kanalweise Prefix-Summe in C)
+        if stride > byte_pp:
+            acc = accumulate
+            mask = (255).__and__
+            for c in range(byte_pp):
+                row[c::byte_pp] = bytes(map(mask, acc(row[c::byte_pp])))
+        return row
+    if filter_type == 2:  # Up: oben addieren (SWAR Big-Int mod-256 Addition)
+        if stride > 0:
+            low_mask, high_mask = _up_filter_masks(stride) if up_masks is None else up_masks
+            a_int = int.from_bytes(row, "little")
+            b_int = int.from_bytes(prev, "little")
+            row[:] = (
+                ((a_int & low_mask) + (b_int & low_mask)) ^ ((a_int ^ b_int) & high_mask)
+            ).to_bytes(stride, "little")
+        return row
+    if filter_type == 3:  # Average: Mitte von links und oben
+        limit = min(byte_pp, stride)
+        for i in range(limit):
+            row[i] = (row[i] + (prev[i] >> 1)) & 0xFF
+        for i, r, b in zip(range(byte_pp, stride), row[byte_pp:], prev[byte_pp:]):
+            row[i] = (r + ((row[i - byte_pp] + b) >> 1)) & 0xFF
+        return row
+    if filter_type == 4:  # Paeth (inlined, C-zip fuer prev/row-Slices)
+        _abs = abs
+        limit = min(byte_pp, stride)
+        for i in range(limit):
             row[i] = (row[i] + prev[i]) & 0xFF
-    elif filter_type == 3:  # Average: Mitte von links und oben
-        for i in range(stride):
-            left = row[i - byte_pp] if i >= byte_pp else 0
-            row[i] = (row[i] + (left + prev[i]) // 2) & 0xFF
-    elif filter_type == 4:  # Paeth
-        for i in range(stride):
-            left = row[i - byte_pp] if i >= byte_pp else 0
-            above = prev[i]
-            above_left = prev[i - byte_pp] if i >= byte_pp else 0
-            row[i] = (row[i] + _paeth(left, above, above_left)) & 0xFF
-    return row
+        for i, r, b, c in zip(range(byte_pp, stride), row[byte_pp:], prev[byte_pp:], prev):
+            a = row[i - byte_pp]
+            d1 = b - c
+            d2 = a - c
+            pa = _abs(d1)
+            pb = _abs(d2)
+            pc = _abs(d1 + d2)
+            if pa <= pb and pa <= pc:
+                row[i] = (r + a) & 0xFF
+            elif pb <= pc:
+                row[i] = (r + b) & 0xFF
+            else:
+                row[i] = (r + c) & 0xFF
+        return row
+    raise PngFormatError(
+        f"Unbekannter Filtertyp {filter_type} in Scanline {row_index} (erlaubt: 0-4)"
+    )
 
 
 def _unfilter_rows(raw: memoryview, stride: int, byte_pp: int, height: int) -> list[bytes]:
     """Alle Scanlines rekonstruieren (Filter umdrehen)."""
     rows: list[bytes] = []
     prev = bytearray(stride)
+    curr = bytearray(stride)
+    up_masks = _up_filter_masks(stride)
+    step = stride + 1
     for y in range(height):
-        base = y * (stride + 1)
+        base = y * step
         filter_type = raw[base]
-        row = _unfilter_row(
-            filter_type,
-            bytearray(raw[base + 1 : base + 1 + stride]),
-            prev,
-            stride,
-            byte_pp,
-            y,
-        )
-        rows.append(bytes(row))
-        prev = row
+        curr[:] = raw[base + 1 : base + step]
+        if filter_type:
+            _unfilter_row(filter_type, curr, prev, stride, byte_pp, y, up_masks)
+        rows.append(bytes(curr))
+        prev, curr = curr, prev
     return rows
 
 
@@ -785,11 +830,17 @@ def _inflate_idats(idats: list[bytes], expected: int) -> memoryview:
 
 
 def decode_png(
-    data: bytes, *, verify_crc: bool = True, max_pixels: int = DEFAULT_MAX_PIXELS
+    data: bytes,
+    *,
+    verify_crc: bool = True,
+    max_pixels: int = DEFAULT_MAX_PIXELS,
+    max_text_bytes: int = DEFAULT_MAX_TEXT_BYTES,
 ) -> PngImage:
     """PNG-Bytes komplett dekodieren, mit einer Obergrenze für die Pixelzahl."""
     if max_pixels < 1:
         raise ValueError("max_pixels muss mindestens 1 sein")
+    if max_text_bytes < 0:
+        raise ValueError("max_text_bytes muss >= 0 sein")
     chunks = read_chunks(data, verify_crc=verify_crc)
     if chunks[0].type_name != "IHDR":
         raise PngFormatError(
@@ -803,7 +854,9 @@ def decode_png(
     pixels = ihdr.width * ihdr.height
     if pixels > max_pixels:
         raise PngUnsupportedError(f"Bild hat {pixels} Pixel, Limit ist {max_pixels}")
-    palette, trns, text, idats, metadata = _split_middle_chunks(chunks, ihdr)
+    palette, trns, text, idats, metadata = _split_middle_chunks(
+        chunks, ihdr, max_text_bytes=max_text_bytes
+    )
     if ihdr.color_type == 3 and palette is None:
         raise PngFormatError("Farbart Palette braucht einen PLTE-Chunk, keiner da")
     if not idats:
@@ -900,6 +953,70 @@ def _iter_row_rgba(
             )
 
 
+def _make_row_rgba_emitter(
+    ihdr: Ihdr,
+    palette: tuple[tuple[int, int, int], ...] | None,
+    trns: bytes | None,
+) -> Callable[[bytearray], Iterator[tuple[int, int, int, int]]]:
+    """Spezialisierter Scanline-zu-RGBA-Emitter (C-Fastpaths für 8-Bit-Formate)."""
+    ct = ihdr.color_type
+    depth = ihdr.bit_depth
+    if depth == 8:
+        if ct == 6:
+            def _emit_rgba8(row: bytearray) -> Iterator[tuple[int, int, int, int]]:
+                return zip(row[0::4], row[1::4], row[2::4], row[3::4])
+
+            return _emit_rgba8
+        if ct == 2 and not trns:
+            def _emit_rgb8(row: bytearray) -> Iterator[tuple[int, int, int, int]]:
+                return zip(row[0::3], row[1::3], row[2::3], repeat(255))
+
+            return _emit_rgb8
+        if ct == 0 and not trns:
+            def _emit_gray8(row: bytearray) -> Iterator[tuple[int, int, int, int]]:
+                return zip(row, row, row, repeat(255))
+
+            return _emit_gray8
+        if ct == 4:
+            def _emit_ga8(row: bytearray) -> Iterator[tuple[int, int, int, int]]:
+                g = row[0::2]
+                return zip(g, g, g, row[1::2])
+
+            return _emit_ga8
+        if ct == 3:
+            assert palette is not None
+            trns_b = trns or b""
+            rgba_palette = tuple(
+                (r, g, b, trns_b[i] if i < len(trns_b) else 255)
+                for i, (r, g, b) in enumerate(palette)
+            )
+            pal_len = len(rgba_palette)
+            lookup = rgba_palette.__getitem__
+            if pal_len == 256:
+                def _emit_pal8_full(row: bytearray) -> Iterator[tuple[int, int, int, int]]:
+                    return map(lookup, row)
+
+                return _emit_pal8_full
+
+            def _emit_pal8_checked(row: bytearray) -> Iterator[tuple[int, int, int, int]]:
+                if row and max(row) >= pal_len:
+                    bad = next(v for v in row if v >= pal_len)
+                    raise PngFormatError(
+                        f"Pixel-Index {bad} zeigt hinter die Palette ({pal_len} Einträge)"
+                    )
+                return map(lookup, row)
+
+            return _emit_pal8_checked
+
+    sample_count = ihdr.width * CHANNELS_PER_COLOR_TYPE[ct]
+
+    def _emit_generic(row: bytearray) -> Iterator[tuple[int, int, int, int]]:
+        samples = _expand_samples(bytes(row), sample_count, depth)
+        return _iter_row_rgba(samples, ihdr, palette, trns)
+
+    return _emit_generic
+
+
 def stream_png_rgba(
     stream: BinaryIO,
     *,
@@ -907,6 +1024,7 @@ def stream_png_rgba(
     max_pixels: int = DEFAULT_MAX_PIXELS,
     max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
     max_chunks: int = DEFAULT_MAX_CHUNKS,
+    decompress_chunk_bytes: int = 16384,
 ) -> Iterator[tuple[int, int, int, int]]:
     """Inkrementeller O(stride)-PNG-Decoder für non-interlaced PNGs (Adam7-Fallback).
 
@@ -915,6 +1033,8 @@ def stream_png_rgba(
     """
     if max_pixels < 1:
         raise ValueError("max_pixels muss mindestens 1 sein")
+    if decompress_chunk_bytes < 1:
+        raise ValueError("decompress_chunk_bytes muss mindestens 1 sein")
     chunk_iter = iter_chunks(
         stream,
         verify_crc=verify_crc,
@@ -967,10 +1087,14 @@ def stream_png_rgba(
     stride = (ihdr.width * ihdr.bit_depth * ch + 7) // 8
     byte_pp = bpp(ihdr.bit_depth, ch)
     row_len = stride + 1
+    height = ihdr.height
+    step_limit = max(row_len, decompress_chunk_bytes)
+    up_masks = _up_filter_masks(stride)
 
     palette_raw: bytes | None = None
     palette: tuple[tuple[int, int, int], ...] | None = None
     trns: bytes | None = None
+    row_emitter: Callable[[bytearray], Iterator[tuple[int, int, int, int]]] | None = None
     prev_name = "IHDR"
     idat_started = False
     saw_iend = False
@@ -979,26 +1103,8 @@ def stream_png_rgba(
     pending = bytearray()
     pending_pos = 0
     prev = bytearray(stride)
+    curr = bytearray(stride)
     rows_emitted = 0
-
-    def drain_rows() -> Iterator[tuple[int, int, int, int]]:
-        nonlocal pending_pos, prev, rows_emitted
-        while len(pending) - pending_pos >= row_len and rows_emitted < ihdr.height:
-            ftype = pending[pending_pos]
-            curr = bytearray(pending[pending_pos + 1 : pending_pos + row_len])
-            pending_pos += row_len
-            curr = _unfilter_row(ftype, curr, prev, stride, byte_pp, rows_emitted)
-            prev = curr
-            rows_emitted += 1
-            samples = _expand_samples(bytes(curr), ihdr.width * ch, ihdr.bit_depth)
-            yield from _iter_row_rgba(samples, ihdr, palette, trns)
-        if pending_pos > 0:
-            if pending_pos >= len(pending):
-                pending.clear()
-                pending_pos = 0
-            elif pending_pos >= 65536:
-                del pending[:pending_pos]
-                pending_pos = 0
 
     for chunk in chunk_iter:
         name = chunk.type_name
@@ -1062,17 +1168,34 @@ def stream_png_rgba(
                 if ihdr.color_type == 3 and palette is None:
                     raise PngFormatError("Farbart Palette braucht einen PLTE-Chunk, keiner da")
                 idat_started = True
+                row_emitter = _make_row_rgba_emitter(ihdr, palette, trns)
+            assert row_emitter is not None
             feed = chunk.data
             try:
                 while feed:
-                    # Maximal eine Scanline + 1 Byte gleichzeitig entpacken -> O(stride) RAM!
-                    step_limit = max(row_len, 65536)
                     part = decompressor.decompress(feed, step_limit)
                     feed = decompressor.unconsumed_tail
                     if part:
                         pending.extend(part)
-                        yield from drain_rows()
-                        if rows_emitted == ihdr.height and len(pending) - pending_pos > 0:
+                        while len(pending) - pending_pos >= row_len and rows_emitted < height:
+                            ftype = pending[pending_pos]
+                            curr[:] = pending[pending_pos + 1 : pending_pos + row_len]
+                            pending_pos += row_len
+                            if ftype:
+                                _unfilter_row(
+                                    ftype, curr, prev, stride, byte_pp, rows_emitted, up_masks
+                                )
+                            prev, curr = curr, prev
+                            rows_emitted += 1
+                            yield from row_emitter(prev)
+                        if pending_pos > 0:
+                            if pending_pos >= len(pending):
+                                pending.clear()
+                                pending_pos = 0
+                            elif pending_pos >= step_limit:
+                                del pending[:pending_pos]
+                                pending_pos = 0
+                        if rows_emitted == height and len(pending) - pending_pos > 0:
                             raise PngFormatError("IDAT-Rohdaten: überschüssige Scanline-Bytes")
                     if decompressor.unused_data:
                         raise PngFormatError("IDAT: überschüssige Bytes nach dem zlib-Stream")
@@ -1091,13 +1214,22 @@ def stream_png_rgba(
     except zlib.error as exc:
         raise PngFormatError(f"IDAT: deflate-Daten sind korrupt ({exc})") from exc
     if tail:
+        assert row_emitter is not None
         pending.extend(tail)
-        yield from drain_rows()
+        while len(pending) - pending_pos >= row_len and rows_emitted < height:
+            ftype = pending[pending_pos]
+            curr[:] = pending[pending_pos + 1 : pending_pos + row_len]
+            pending_pos += row_len
+            if ftype:
+                _unfilter_row(ftype, curr, prev, stride, byte_pp, rows_emitted, up_masks)
+            prev, curr = curr, prev
+            rows_emitted += 1
+            yield from row_emitter(prev)
     if not decompressor.eof:
         raise PngFormatError("IDAT: zlib-Stream abgeschnitten")
-    if rows_emitted < ihdr.height:
+    if rows_emitted < height:
         raise PngFormatError(
-            f"IDAT-Rohdaten abgeschnitten: nur {rows_emitted}/{ihdr.height} Scanlines"
+            f"IDAT-Rohdaten abgeschnitten: nur {rows_emitted}/{height} Scanlines"
         )
     if len(pending) - pending_pos > 0:
         raise PngFormatError("IDAT-Rohdaten: überschüssige Scanline-Bytes")

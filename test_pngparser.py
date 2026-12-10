@@ -1085,6 +1085,143 @@ class IoAndExportTests(unittest.TestCase):
         with self.assertRaisesRegex(PngFormatError, "IEND darf keine Daten"):
             list(pngparser.stream_png_rgba(io.BytesIO(bad_iend)))
 
+    def test_cumulative_text_limit_across_multiple_chunks(self) -> None:
+        ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+        # 5 small tEXt chunks of 40 bytes each -> 200 bytes cumulative > max_text_bytes=128
+        text_chunks = [
+            make_chunk(b"tEXt", f"k{i}".encode() + b"\x00" + b"x" * 38)
+            for i in range(5)
+        ]
+        data = b"".join(
+            [
+                SIGNATURE,
+                make_chunk(b"IHDR", ihdr),
+                *text_chunks,
+                make_chunk(b"IDAT", zlib.compress(b"\x00\x01\x02\x03")),
+                make_chunk(b"IEND", b""),
+            ]
+        )
+        # Allowed when cumulative limit is generous
+        img = decode_png(data, max_text_bytes=256)
+        self.assertEqual(len(img.text), 5)
+        # Rejected when cumulative sum exceeds max_text_bytes
+        with self.assertRaisesRegex(pngparser.PngUnsupportedError, "kumulative Textdaten"):
+            decode_png(data, max_text_bytes=128)
+        with self.assertRaisesRegex(ValueError, "max_text_bytes"):
+            decode_png(data, max_text_bytes=-1)
+
+    def test_stream_png_rgba_all_8bit_color_types_and_palette_bounds(self) -> None:
+        cases = [
+            # Grayscale 8-bit
+            encode_png(3, 2, 8, 0, rows=[bytes((10, 20, 30)), bytes((40, 50, 60))]),
+            # Grayscale+Alpha 8-bit
+            encode_png(2, 2, 8, 4, rows=[bytes((10, 200, 30, 100)), bytes((40, 255, 50, 0))]),
+            # RGB 8-bit
+            encode_png(2, 2, 8, 2, rows=[bytes((1, 2, 3, 4, 5, 6)), bytes((7, 8, 9, 10, 11, 12))]),
+            # RGBA 8-bit
+            encode_png(2, 1, 8, 6, rows=[bytes((1, 2, 3, 4, 5, 6, 7, 8))]),
+            # Palette 8-bit (< 256 entries) with tRNS
+            encode_png(
+                2,
+                2,
+                8,
+                3,
+                rows=[b"\x00\x01", b"\x01\x00"],
+                palette=bytes((10, 20, 30, 40, 50, 60)),
+                trns=b"\x80",
+            ),
+            # Palette 8-bit (full 256 entries)
+            encode_png(
+                4,
+                1,
+                8,
+                3,
+                rows=[bytes((0, 127, 200, 255))],
+                palette=bytes(v for i in range(256) for v in (i, 255 - i, (i * 3) & 0xFF)),
+            ),
+            # Grayscale 8-bit with tRNS
+            encode_png(2, 1, 8, 0, rows=[bytes((5, 9))], trns=struct.pack(">H", 5)),
+        ]
+        for idx, png_bytes in enumerate(cases):
+            with self.subTest(case=idx):
+                expected = list(decode_png(png_bytes).iter_rgba())
+                streamed = list(pngparser.stream_png_rgba(io.BytesIO(png_bytes)))
+                self.assertEqual(streamed, expected)
+
+        # Out-of-bounds palette index in streaming mode must raise PngFormatError
+        bad_pal = encode_png(
+            2, 1, 8, 3, rows=[b"\x00\x05"], palette=bytes((1, 2, 3, 4, 5, 6))
+        )
+        with self.assertRaisesRegex(PngFormatError, "hinter die Palette"):
+            list(pngparser.stream_png_rgba(io.BytesIO(bad_pal)))
+
+    def test_stream_png_rgba_security_and_robustness(self) -> None:
+        ihdr = struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0)
+        # 1. Corrupt zlib stream
+        corrupt_zlib = b"".join(
+            [SIGNATURE, make_chunk(b"IHDR", ihdr), make_chunk(b"IDAT", b"not-zlib"), make_chunk(b"IEND", b"")]
+        )
+        with self.assertRaisesRegex(PngFormatError, "deflate-Daten sind korrupt"):
+            list(pngparser.stream_png_rgba(io.BytesIO(corrupt_zlib)))
+
+        # 2. Truncated / incomplete zlib stream
+        full_comp = zlib.compress(b"\x00" + b"\x01" * 8 + b"\x00" + b"\x02" * 8)
+        trunc_zlib = b"".join(
+            [SIGNATURE, make_chunk(b"IHDR", ihdr), make_chunk(b"IDAT", full_comp[:-4]), make_chunk(b"IEND", b"")]
+        )
+        with self.assertRaisesRegex(PngFormatError, "abgeschnitten|korrupt"):
+            list(pngparser.stream_png_rgba(io.BytesIO(trunc_zlib)))
+
+        # 3. CRC error
+        good = encode_png(2, 2, 8, 6, rows=[bytes(range(8)), bytes(range(8, 16))])
+        bad_crc = bytearray(good)
+        bad_crc[-17] ^= 0xFF
+        with self.assertRaisesRegex(PngFormatError, "CRC32 passt nicht"):
+            list(pngparser.stream_png_rgba(io.BytesIO(bytes(bad_crc))))
+
+        # 4. Decompression bomb (IDAT expands far beyond height * (stride + 1))
+        bomb_idat = zlib.compress(b"\x00" * (2 * 1024 * 1024))
+        bomb_png = b"".join(
+            [SIGNATURE, make_chunk(b"IHDR", ihdr), make_chunk(b"IDAT", bomb_idat), make_chunk(b"IEND", b"")]
+        )
+        with self.assertRaisesRegex(PngFormatError, "überschüssige Scanline-Bytes"):
+            list(pngparser.stream_png_rgba(io.BytesIO(bomb_png)))
+
+        # 5. Trailing bytes after zlib stream inside IDAT
+        junk_after_zlib = b"".join(
+            [SIGNATURE, make_chunk(b"IHDR", ihdr), make_chunk(b"IDAT", full_comp + b"extra"), make_chunk(b"IEND", b"")]
+        )
+        with self.assertRaisesRegex(PngFormatError, "zlib-Stream"):
+            list(pngparser.stream_png_rgba(io.BytesIO(junk_after_zlib)))
+
+        # 6. Unknown filter type (5)
+        bad_filter = b"".join(
+            [
+                SIGNATURE,
+                make_chunk(b"IHDR", ihdr),
+                make_chunk(b"IDAT", zlib.compress(b"\x05" + b"\x00" * 8 + b"\x00" * 9)),
+                make_chunk(b"IEND", b""),
+            ]
+        )
+        with self.assertRaisesRegex(PngFormatError, "Unbekannter Filtertyp 5"):
+            list(pngparser.stream_png_rgba(io.BytesIO(bad_filter)))
+
+        # 7. Resource limits (max_pixels, max_chunk_bytes, max_chunks, decompress_chunk_bytes)
+        with self.assertRaisesRegex(pngparser.PngUnsupportedError, "Limit ist"):
+            list(pngparser.stream_png_rgba(io.BytesIO(good), max_pixels=3))
+        with self.assertRaisesRegex(pngparser.PngUnsupportedError, "Limit ist"):
+            list(pngparser.stream_png_rgba(io.BytesIO(good), max_chunk_bytes=8))
+        with self.assertRaisesRegex(pngparser.PngUnsupportedError, "Zu viele Chunks"):
+            list(pngparser.stream_png_rgba(io.BytesIO(good), max_chunks=2))
+        with self.assertRaisesRegex(ValueError, "decompress_chunk_bytes"):
+            list(pngparser.stream_png_rgba(io.BytesIO(good), decompress_chunk_bytes=0))
+
+        # 8. Small decompress_chunk_bytes still decodes identically
+        self.assertEqual(
+            list(pngparser.stream_png_rgba(io.BytesIO(good), decompress_chunk_bytes=1)),
+            list(decode_png(good).iter_rgba()),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
