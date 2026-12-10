@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import struct
 import tempfile
 import unittest
 import zlib
-from typing import ClassVar
+from typing import ClassVar, cast
+from unittest.mock import patch
 
 import pngparser
 from pngparser import (
@@ -711,6 +713,109 @@ class InterlaceTests(unittest.TestCase):
 
 class IoAndExportTests(unittest.TestCase):
     """Datei-I/O und PPM-Export (damit man das Ergebnis anschauen kann)."""
+
+    def test_cli_json_metadata_and_bounded_pixel_sample(self) -> None:
+        data = encode_png(
+            2,
+            1,
+            8,
+            6,
+            rows=[bytes((1, 2, 3, 4, 5, 6, 7, 8))],
+            texts=[("Titel", 'Grüße "PNG"')],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "bild.png")
+            with open(source, "wb") as fh:
+                fh.write(data)
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = pngparser.main([source, "--json", "--pixels", "1"])
+
+        doc = cast("dict[str, object]", json.loads(out.getvalue()))
+        self.assertEqual(code, 0)
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(doc["schema_version"], 1)
+        self.assertEqual((doc["width"], doc["height"], doc["color_type"]), (2, 1, 6))
+        self.assertEqual(doc["text"], {"Titel": 'Grüße "PNG"'})
+        self.assertEqual(doc["pixels"], [[1, 2, 3, 4]])
+        chunks = cast("list[dict[str, object]]", doc["chunks"])
+        self.assertEqual(
+            [chunk["type"] for chunk in chunks], ["IHDR", "tEXt", "IDAT", "IEND"]
+        )
+        self.assertEqual(
+            (chunks[0]["offset"], chunks[0]["length"], chunks[0]["crc_ok"]),
+            (8, 13, True),
+        )
+
+    def test_cli_json_omits_pixels_unless_requested(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "bild.png")
+            with open(source, "wb") as fh:
+                fh.write(encode_png(1, 1, 8, 2, rows=[bytes((1, 2, 3))]))
+            for flags in ([], ["--pixels", "0"]):
+                out = io.StringIO()
+                with self.subTest(flags=flags), contextlib.redirect_stdout(out):
+                    self.assertEqual(pngparser.main([source, "--json", *flags]), 0)
+                    doc = cast("dict[str, object]", json.loads(out.getvalue()))
+                    if flags:
+                        self.assertEqual(doc["pixels"], [])
+                    else:
+                        self.assertNotIn("pixels", doc)
+
+    def test_cli_json_writes_multiple_bounded_pixel_batches(self) -> None:
+        count = 2049
+        pixels = [(255, i % 256, 101, 255) for i in range(count)]
+        raster = b"".join(bytes(pixel) for pixel in pixels)
+        out = io.StringIO()
+        write = out.write
+        largest_write = 0
+
+        def tracked_write(text: str) -> int:
+            nonlocal largest_write
+            largest_write = max(largest_write, len(text))
+            return write(text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "sample.png")
+            with open(path, "wb") as fh:
+                _ = fh.write(encode_png(count, 1, 8, 6, rows=[raster]))
+            with (
+                contextlib.redirect_stdout(out),
+                patch.object(out, "write", tracked_write),
+            ):
+                self.assertEqual(
+                    pngparser.main([path, "--json", "--pixels", str(count)]), 0
+                )
+        result = out.getvalue()
+        self.assertLess(largest_write, len(result) // 2)
+        doc = cast("dict[str, object]", json.loads(result))
+        self.assertEqual(doc["pixels"], [list(pixel) for pixel in pixels])
+        self.assertEqual(result.count("\n"), 1)
+
+    def test_cli_json_is_exclusive_with_export_flags(self) -> None:
+        for flag in ("--ppm", "--pam"):
+            err = io.StringIO()
+            with self.subTest(flag=flag):
+                with (
+                    contextlib.redirect_stderr(err),
+                    self.assertRaises(SystemExit) as raised,
+                ):
+                    _ = pngparser.main(["bild.png", "--json", flag, "ausgabe"])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("--json", err.getvalue())
+                self.assertIn(flag, err.getvalue())
+
+    def test_cli_json_rejects_negative_pixels_before_reading_input(self) -> None:
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            _ = pngparser.main(["fehlt.png", "--json", "--pixels", "-1"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("--pixels muss mit --json mindestens 0 sein", err.getvalue())
 
     def test_load_from_file(self) -> None:
         data = encode_png(1, 1, 8, 2, rows=[b"\xff\x00\x00"])
