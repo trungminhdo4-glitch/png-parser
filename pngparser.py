@@ -28,8 +28,9 @@ import json
 import os
 import struct
 import sys
+import tempfile
 import zlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
 from itertools import islice
@@ -481,6 +482,10 @@ def _parse_ihdr(chunk: Chunk) -> Ihdr:
     )
     if width == 0 or height == 0:
         raise PngFormatError("Breite und Höhe müssen größer als 0 sein")
+    if width > 0x7FFFFFFF or height > 0x7FFFFFFF:
+        raise PngFormatError(
+            f"Breite/Höhe ({width}x{height}) überschreitet die PNG-Spec-Grenze 2^31-1"
+        )
     if ct not in CHANNELS_PER_COLOR_TYPE:
         raise PngFormatError(f"Unbekannte Farbart {ct} (erlaubt: 0, 2, 3, 4, 6)")
     if depth not in VALID_BIT_DEPTHS[ct]:
@@ -580,9 +585,11 @@ def _split_middle_chunks(
                     )
             trns = chunk.data
         elif name == "tEXt":
-            if b"\x00" in chunk.data:
-                keyword, _, value = chunk.data.partition(b"\x00")
-                text[keyword.decode("latin-1")] = value.decode("latin-1")
+            if b"\x00" not in chunk.data:
+                raise PngFormatError("tEXt-Chunk fehlt das NUL-Trennzeichen")
+            keyword_bytes, _, value = chunk.data.partition(b"\x00")
+            keyword = _validate_text_keyword(keyword_bytes)
+            text[keyword] = value.decode("latin-1")
         elif name == "zTXt":
             if b"\x00" in chunk.data:
                 keyword, _, rest = chunk.data.partition(b"\x00")
@@ -846,6 +853,24 @@ def decode_png(
         _rows=rows,
         metadata=metadata,
     )
+
+
+def _validate_text_keyword(keyword: bytes) -> str:
+    """PNG-Spec 11.3.4.3: tEXt-Schlüsselwort hat 1..79 druckbare Latin-1-Bytes,
+    keine führenden/abschließenden oder doppelten Leerzeichen."""
+    if not (1 <= len(keyword) <= 79):
+        raise PngFormatError(
+            f"tEXt-Schlüsselwort muss 1 bis 79 Bytes lang sein (hat {len(keyword)})"
+        )
+    if keyword.startswith(b" ") or keyword.endswith(b" ") or b"  " in keyword:
+        raise PngFormatError(
+            "tEXt-Schlüsselwort darf keine führenden, abschließenden oder doppelten Leerzeichen enthalten"
+        )
+    if not all(32 <= b <= 126 or 161 <= b <= 255 for b in keyword):
+        raise PngFormatError(
+            "tEXt-Schlüsselwort enthält ungültige Steuerzeichen (erlaubt: Latin-1 32..126, 161..255)"
+        )
+    return keyword.decode("latin-1")
 
 
 def _iter_row_rgba(
@@ -1120,11 +1145,24 @@ def _validate_palette_indices(
 
 
 def load(
-    path: str, *, verify_crc: bool = True, max_pixels: int = DEFAULT_MAX_PIXELS
+    path: str,
+    *,
+    verify_crc: bool = True,
+    max_pixels: int = DEFAULT_MAX_PIXELS,
+    max_bytes: int | None = None,
 ) -> PngImage:
-    """PNG-Datei lesen und dekodieren."""
+    """PNG-Datei lesen und dekodieren (optional mit Byte-Obergrenze max_bytes)."""
+    if max_bytes is not None and max_bytes < 1:
+        raise ValueError("max_bytes muss mindestens 1 sein")
     with open(path, "rb") as fh:
-        data = fh.read()
+        if max_bytes is None:
+            data = fh.read()
+        else:
+            data = fh.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise PngUnsupportedError(
+                    f"PNG-Datei überschreitet das Limit von {max_bytes} Bytes"
+                )
     return decode_png(data, verify_crc=verify_crc, max_pixels=max_pixels)
 
 
@@ -1133,21 +1171,42 @@ def _write_pixel_blocks(stream: BinaryIO, pixels: Iterator[bytes]) -> None:
         _ = stream.write(block)
 
 
+def _atomic_write_binary(path: str, writer: Callable[[BinaryIO], None]) -> None:
+    """Atomar über eine temporäre Datei im Zielverzeichnis schreiben."""
+    target_dir = os.path.dirname(os.path.abspath(path)) or "."
+    tmp_path: str | None = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=".pngparser-", suffix=".tmp", dir=target_dir)
+        with os.fdopen(fd, "wb") as fh:
+            writer(fh)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            with suppress(OSError):
+                os.unlink(tmp_path)
+        raise
+
+
 def write_ppm(img: PngImage, path: str) -> None:
-    """Als PPM (P6, RGB) exportieren — Alpha geht verloren, PPM kennt kein Alpha."""
-    with open(path, "wb") as fh:
+    """Als PPM (P6, RGB) atomar exportieren — Alpha geht verloren, PPM kennt kein Alpha."""
+    def _write(fh: BinaryIO) -> None:
         fh.write(b"P6\n%d %d\n255\n" % (img.width, img.height))
         _write_pixel_blocks(fh, (bytes((r, g, b)) for r, g, b, _ in img.iter_rgba()))
 
+    _atomic_write_binary(path, _write)
+
 
 def write_pam(img: PngImage, path: str) -> None:
-    """Als PAM (P7) mit 8-Bit-RGBA exportieren."""
-    with open(path, "wb") as fh:
+    """Als PAM (P7) mit 8-Bit-RGBA atomar exportieren."""
+    def _write(fh: BinaryIO) -> None:
         fh.write(
             b"P7\nWIDTH %d\nHEIGHT %d\nDEPTH 4\nMAXVAL 255\n"
             b"TUPLTYPE RGB_ALPHA\nENDHDR\n" % (img.width, img.height)
         )
         _write_pixel_blocks(fh, (bytes(pixel) for pixel in img.iter_rgba()))
+
+    _atomic_write_binary(path, _write)
 
 
 # --------------------------------------------------------------------------
@@ -1239,8 +1298,10 @@ def main(argv: list[str] | None = None) -> int:
     max_pixels = cast(int, args.max_pixels)
     if max_pixels < 1:
         parser.error("--max-pixels muss mindestens 1 sein")
-    if json_mode and pixels is not None and pixels < 0:
-        parser.error("--pixels muss mit --json mindestens 0 sein")
+    if pixels is not None and pixels < 0:
+        if json_mode:
+            parser.error("--pixels muss mit --json mindestens 0 sein")
+        parser.error("--pixels darf nicht negativ sein")
 
     try:
         img = load(path, verify_crc=not no_crc, max_pixels=max_pixels)

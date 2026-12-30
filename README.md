@@ -178,6 +178,6 @@ CI-Job Netzwerkzugriff; die Tests selbst laufen offline.
 - IMPLEMENTED: Decoder (alle Farbarten/Bittiefen, non-interlaced UND Adam7),
   CRC-Check, tRNS/tEXt, PPM-Export, CLI, Review-Fixes (doppelte PLTE/tRNS
   abgelehnt, Paletten-Index-Bounds, CLI fängt auch OSError).
-- TESTED: 67/67 Unittests lokal mit Python 3.12.10 unter Windows. Die oben
-  verlinkten CI-Läufe zeigen die Ergebnisse der weiteren Plattformen und
+- TESTED: Unittests lokal mit Python 3.12 unter Windows (`python -m unittest discover -s . -p "test_*.py"`).
+  Die oben verlinkten CI-Läufe zeigen die Ergebnisse der weiteren Plattformen und
   Python-Versionen.
