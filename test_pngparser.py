@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import struct
 import tempfile
 import unittest
 import zlib
-from typing import ClassVar
+from typing import ClassVar, cast
+from unittest.mock import patch
 
 import pngparser
 from pngparser import (
@@ -712,6 +714,109 @@ class InterlaceTests(unittest.TestCase):
 class IoAndExportTests(unittest.TestCase):
     """Datei-I/O und PPM-Export (damit man das Ergebnis anschauen kann)."""
 
+    def test_cli_json_metadata_and_bounded_pixel_sample(self) -> None:
+        data = encode_png(
+            2,
+            1,
+            8,
+            6,
+            rows=[bytes((1, 2, 3, 4, 5, 6, 7, 8))],
+            texts=[("Titel", 'Grüße "PNG"')],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "bild.png")
+            with open(source, "wb") as fh:
+                fh.write(data)
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = pngparser.main([source, "--json", "--pixels", "1"])
+
+        doc = cast("dict[str, object]", json.loads(out.getvalue()))
+        self.assertEqual(code, 0)
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(doc["schema_version"], 1)
+        self.assertEqual((doc["width"], doc["height"], doc["color_type"]), (2, 1, 6))
+        self.assertEqual(doc["text"], {"Titel": 'Grüße "PNG"'})
+        self.assertEqual(doc["pixels"], [[1, 2, 3, 4]])
+        chunks = cast("list[dict[str, object]]", doc["chunks"])
+        self.assertEqual(
+            [chunk["type"] for chunk in chunks], ["IHDR", "tEXt", "IDAT", "IEND"]
+        )
+        self.assertEqual(
+            (chunks[0]["offset"], chunks[0]["length"], chunks[0]["crc_ok"]),
+            (8, 13, True),
+        )
+
+    def test_cli_json_omits_pixels_unless_requested(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "bild.png")
+            with open(source, "wb") as fh:
+                fh.write(encode_png(1, 1, 8, 2, rows=[bytes((1, 2, 3))]))
+            for flags in ([], ["--pixels", "0"]):
+                out = io.StringIO()
+                with self.subTest(flags=flags), contextlib.redirect_stdout(out):
+                    self.assertEqual(pngparser.main([source, "--json", *flags]), 0)
+                    doc = cast("dict[str, object]", json.loads(out.getvalue()))
+                    if flags:
+                        self.assertEqual(doc["pixels"], [])
+                    else:
+                        self.assertNotIn("pixels", doc)
+
+    def test_cli_json_writes_multiple_bounded_pixel_batches(self) -> None:
+        count = 2049
+        pixels = [(255, i % 256, 101, 255) for i in range(count)]
+        raster = b"".join(bytes(pixel) for pixel in pixels)
+        out = io.StringIO()
+        write = out.write
+        largest_write = 0
+
+        def tracked_write(text: str) -> int:
+            nonlocal largest_write
+            largest_write = max(largest_write, len(text))
+            return write(text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "sample.png")
+            with open(path, "wb") as fh:
+                _ = fh.write(encode_png(count, 1, 8, 6, rows=[raster]))
+            with (
+                contextlib.redirect_stdout(out),
+                patch.object(out, "write", tracked_write),
+            ):
+                self.assertEqual(
+                    pngparser.main([path, "--json", "--pixels", str(count)]), 0
+                )
+        result = out.getvalue()
+        self.assertLess(largest_write, len(result) // 2)
+        doc = cast("dict[str, object]", json.loads(result))
+        self.assertEqual(doc["pixels"], [list(pixel) for pixel in pixels])
+        self.assertEqual(result.count("\n"), 1)
+
+    def test_cli_json_is_exclusive_with_export_flags(self) -> None:
+        for flag in ("--ppm", "--pam"):
+            err = io.StringIO()
+            with self.subTest(flag=flag):
+                with (
+                    contextlib.redirect_stderr(err),
+                    self.assertRaises(SystemExit) as raised,
+                ):
+                    _ = pngparser.main(["bild.png", "--json", flag, "ausgabe"])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("--json", err.getvalue())
+                self.assertIn(flag, err.getvalue())
+
+    def test_cli_json_rejects_negative_pixels_before_reading_input(self) -> None:
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            _ = pngparser.main(["fehlt.png", "--json", "--pixels", "-1"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("--pixels muss mit --json mindestens 0 sein", err.getvalue())
+
     def test_load_from_file(self) -> None:
         data = encode_png(1, 1, 8, 2, rows=[b"\xff\x00\x00"])
         with tempfile.TemporaryDirectory() as tmp:
@@ -845,6 +950,140 @@ class IoAndExportTests(unittest.TestCase):
         ]
         with self.assertRaisesRegex(PngFormatError, "zlib-Stream"):
             decode_png(b"".join(parts))
+
+    def test_iter_chunks_enforces_chunk_count_and_size_bounds(self) -> None:
+        base = encode_png(2, 2, 8, 2, rows=[bytes((1, 2, 3, 4, 5, 6))] * 2)
+        chunks = list(pngparser.iter_chunks(io.BytesIO(base)))
+        self.assertEqual([c.type_name for c in chunks], ["IHDR", "IDAT", "IEND"])
+
+        with self.assertRaisesRegex(pngparser.PngUnsupportedError, "Zu viele Chunks"):
+            list(pngparser.iter_chunks(io.BytesIO(base), max_chunks=2))
+
+        with self.assertRaisesRegex(pngparser.PngUnsupportedError, "Limit ist"):
+            list(pngparser.iter_chunks(io.BytesIO(base), max_chunk_bytes=8))
+
+    def test_extended_metadata_ztxt_itxt_phys_gama_srgb_time(self) -> None:
+        ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+        ztxt = b"Author\x00\x00" + zlib.compress(b"Ada Lovelace")
+        itxt_plain = b"Title\x00\x00\x00de\x00Titel\x00Pr\xc3\xbcfung"
+        itxt_comp = b"Note\x00\x01\x00en\x00Note\x00" + zlib.compress("Ümlaut 🚀".encode())
+        phys = struct.pack(">IIB", 3780, 3780, 1)
+        gama = struct.pack(">I", 45455)
+        srgb = bytes((0,))
+        time_b = struct.pack(">HBBBBB", 2026, 12, 10, 16, 30, 0)
+        data = b"".join(
+            [
+                SIGNATURE,
+                make_chunk(b"IHDR", ihdr),
+                make_chunk(b"zTXt", ztxt),
+                make_chunk(b"iTXt", itxt_plain),
+                make_chunk(b"iTXt", itxt_comp),
+                make_chunk(b"pHYs", phys),
+                make_chunk(b"gAMA", gama),
+                make_chunk(b"sRGB", srgb),
+                make_chunk(b"tIME", time_b),
+                make_chunk(b"IDAT", zlib.compress(b"\x00\x10\x20\x30")),
+                make_chunk(b"IEND", b""),
+            ]
+        )
+        img = decode_png(data)
+        self.assertEqual(img.text["Author"], "Ada Lovelace")
+        self.assertEqual(img.text["Title"], "Prüfung")
+        self.assertEqual(img.text["Note"], "Ümlaut 🚀")
+        self.assertEqual(img.metadata["phys"], {"ppu_x": 3780, "ppu_y": 3780, "unit": "meter"})
+        self.assertEqual(img.metadata["gamma"], 0.45455)
+        self.assertEqual(img.metadata["srgb_intent"], "perceptual")
+        self.assertEqual(img.metadata["time"], "2026-12-10T16:30:00Z")
+
+    def test_ztxt_decompression_bomb_rejected(self) -> None:
+        ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+        bomb = b"Bomb\x00\x00" + zlib.compress(b"A" * (2 * 1024 * 1024))
+        data = b"".join(
+            [
+                SIGNATURE,
+                make_chunk(b"IHDR", ihdr),
+                make_chunk(b"zTXt", bomb),
+                make_chunk(b"IDAT", zlib.compress(b"\x00\x01\x02\x03")),
+                make_chunk(b"IEND", b""),
+            ]
+        )
+        with self.assertRaisesRegex(pngparser.PngUnsupportedError, "entpackte Daten ueberschreiten Limit"):
+            decode_png(data)
+
+    def test_stream_png_rgba_differential_matches_decode_png_across_filters(self) -> None:
+        width, height = 17, 15
+        rows = [
+            bytes(((x * 13 + y * 29 + c * 7) & 0xFF) for x in range(width) for c in range(4))
+            for y in range(height)
+        ]
+        # Construct raw scanlines using all 5 PNG filters cyclically
+        raw_lines = bytearray()
+        prev = bytes(width * 4)
+        for y, row in enumerate(rows):
+            ftype = y % 5
+            raw_lines.append(ftype)
+            if ftype == 0:
+                raw_lines.extend(row)
+            elif ftype == 1:
+                raw_lines.extend((row[i] - (row[i - 4] if i >= 4 else 0)) & 0xFF for i in range(len(row)))
+            elif ftype == 2:
+                raw_lines.extend((row[i] - prev[i]) & 0xFF for i in range(len(row)))
+            elif ftype == 3:
+                raw_lines.extend(
+                    (row[i] - (((row[i - 4] if i >= 4 else 0) + prev[i]) // 2)) & 0xFF
+                    for i in range(len(row))
+                )
+            else:
+                def paeth(a: int, b: int, c: int) -> int:
+                    p = a + b - c
+                    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                    return a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+
+                raw_lines.extend(
+                    (
+                        row[i]
+                        - paeth(
+                            row[i - 4] if i >= 4 else 0,
+                            prev[i],
+                            prev[i - 4] if i >= 4 else 0,
+                        )
+                    )
+                    & 0xFF
+                    for i in range(len(row))
+                )
+            prev = row
+        comp = zlib.compress(bytes(raw_lines))
+        # Split compressed stream into multiple IDAT chunks
+        mid = len(comp) // 2
+        ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+        png_bytes = b"".join(
+            [
+                SIGNATURE,
+                make_chunk(b"IHDR", ihdr),
+                make_chunk(b"IDAT", comp[:mid]),
+                make_chunk(b"IDAT", comp[mid:]),
+                make_chunk(b"IEND", b""),
+            ]
+        )
+        expected = list(decode_png(png_bytes).iter_rgba())
+        streamed = list(pngparser.stream_png_rgba(io.BytesIO(png_bytes)))
+        self.assertEqual(streamed, expected)
+
+    def test_stream_png_rgba_rejects_nonempty_iend_and_trailing_bytes(self) -> None:
+        good = encode_png(1, 1, 8, 2, rows=[bytes((1, 2, 3))])
+        with self.assertRaisesRegex(PngFormatError, "hinter IEND"):
+            list(pngparser.stream_png_rgba(io.BytesIO(good + b"junk")))
+        ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+        bad_iend = b"".join(
+            [
+                SIGNATURE,
+                make_chunk(b"IHDR", ihdr),
+                make_chunk(b"IDAT", zlib.compress(b"\x00\x01\x02\x03")),
+                make_chunk(b"IEND", b"x"),
+            ]
+        )
+        with self.assertRaisesRegex(PngFormatError, "IEND darf keine Daten"):
+            list(pngparser.stream_png_rgba(io.BytesIO(bad_iend)))
 
 
 if __name__ == "__main__":

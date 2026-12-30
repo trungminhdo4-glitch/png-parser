@@ -32,6 +32,7 @@ python pngparser.py bild.png                 # Info + Chunktabelle + CRC-Status
 python pngparser.py bild.png --ppm out.ppm   # in PPM (P6) exportieren
 python pngparser.py bild.png --pam out.pam   # in PAM (P7) mit Alphakanal exportieren
 python pngparser.py bild.png --pixels 8      # erste 8 Pixel zeigen
+python pngparser.py bild.png --json --pixels 8 > info.json
 python pngparser.py bild.png --max-pixels 25000000  # größere Bilder zulassen
 python pngparser.py bild.png --no-crc        # CRC aus (Fehlersuche)
 ```
@@ -45,6 +46,14 @@ PAM schreibt vier 8-Bit-Kanäle pro Pixel und übernimmt die Transparenz
 aus dem Alphakanal oder aus `tRNS`. Der Export ist auch über
 `img.save_pam("out.pam")` verfügbar. Beide Exportformate schreiben das
 Raster in Blöcken.
+
+`--json` schreibt genau ein JSON-Dokument nach stdout (`schema_version: 1`).
+Es enthält Maße, Farbart, Bittiefe, Interlace, tEXt und eine Liste der Chunks
+mit Dateioffset, Nutzdatenlänge und CRC-Status. Nur mit `--pixels N` kommt
+ein Array mit bis zu N RGBA-Pixeln in Rasterreihenfolge hinzu (N ≥ 0).
+Die Ausgabe schreibt Pixel in Blöcken, statt die ganze Stichprobe zu puffern.
+`--json` ist nicht mit `--ppm` oder `--pam` kombinierbar. Lesefehler gehen
+weiterhin nach stderr.
 
 ## Das Know-how — PNG-Dateistruktur Byte je Byte
 
@@ -150,11 +159,25 @@ aus der Spec (jede Zelle genau einmal).
 - [ ] Gegenprobe gegen Pillow über 1000 Zufalls-PNGs (wenn offline-Vorinstall)
 - [ ] Weiter in der RE-Liste: ZIP-Dateiformat als nächste Übung (Nr. 2)
 
+## Tests
+
+Python 3.10 oder neuer; es sind keine zusätzlichen Pakete erforderlich:
+
+```sh
+python -m unittest discover -s . -p "test_*.py" -v
+```
+
+Die Fixtures entstehen im Test selbst. Der Testlauf benötigt weder Downloads
+noch externe Bilddateien. [GitHub Actions](https://github.com/trungminhdo4-glitch/png-parser/actions/workflows/tests.yml)
+führt die Suite bei Pushes und Pull Requests unter Linux und Windows mit
+Python 3.10, 3.12 und 3.14 aus. Checkout und Python-Einrichtung benötigen im
+CI-Job Netzwerkzugriff; die Tests selbst laufen offline.
+
 ## Status (FACT / IMPLEMENTED / TESTED)
 
 - IMPLEMENTED: Decoder (alle Farbarten/Bittiefen, non-interlaced UND Adam7),
   CRC-Check, tRNS/tEXt, PPM-Export, CLI, Review-Fixes (doppelte PLTE/tRNS
   abgelehnt, Paletten-Index-Bounds, CLI fängt auch OSError).
-- TESTED (Stand 2026-11-20): 67/67 unittests (`python -m unittest test_pngparser`), ruff clean,
-  basedpyright 0 Errors / 0 Warnungen, CLI-Feldtest mit generiertem sowie
-  gezielt korruptiertem PNG (CRC-Fehler-Fall: Exit 1, Fehler auf stderr).
+- TESTED: Unittests lokal mit Python 3.12 unter Windows (`python -m unittest discover -s . -p "test_*.py"`).
+  Die oben verlinkten CI-Läufe zeigen die Ergebnisse der weiteren Plattformen und
+  Python-Versionen.
